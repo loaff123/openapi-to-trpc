@@ -56,10 +56,60 @@ describe('generated routers', () => {
     await expect(client.posts.getPostsPostId.query({ postId: 0 })).rejects.toMatchObject({
       data: { code: 'BAD_REQUEST' },
     })
-    await expect(client.posts.getPostsPostId.query({ postId: 1 })).rejects.toMatchObject({
+    await expect(
+      client.posts.putPostsPostId.mutate({ postId: 1, title: 'a' }),
+    ).rejects.toMatchObject({ data: { code: 'NOT_IMPLEMENTED' } })
+    // An input that holds itself is sent as it is, less its undefined keys; zod drops the
+    // key the schema does not know.
+    const input: { limit: undefined; self?: object } = { limit: undefined }
+    input.self = input
+    await expect(client.posts.getPosts.query(input)).rejects.toMatchObject({
       data: { code: 'NOT_IMPLEMENTED' },
     })
-    expect(requests.map((request) => request.credentials)).toStrictEqual(['include', 'include'])
+    expect(requests.map((request) => request.credentials)).toStrictEqual([
+      'include',
+      'include',
+      'include',
+    ])
+  })
+
+  // Where each layout's client sends its requests (see LAYOUTS in setup.ts), and so where the
+  // router is mounted: the zod and effect clients read it from the environment, the arktype one
+  // from its env module, and the valibot one is left on the default, the same-origin `/`.
+  it.each([
+    ['zod', '/trpc'],
+    ['valibot', '/'],
+    ['arktype', '/trpc'],
+    ['effect', '/trpc'],
+  ])('sends an int64 a resolver returns to the %s client as a bigint', async (schema, endpoint) => {
+    const { appRouter } = await import(`./__generated__/${schema}/routes/index.ts`)
+    vi.stubEnv('API_URL', 'http://localhost/trpc')
+    vi.stubEnv('VITE_API_URL', 'http://localhost/trpc')
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) =>
+      fetchRequestHandler({
+        endpoint,
+        // The valibot client asks for a same-origin path, which a page resolves on its origin.
+        req: new Request(
+          new URL(input instanceof Request ? input.url : input, 'http://localhost'),
+          init,
+        ),
+        router: appRouter,
+        createContext: () => ({}),
+      }),
+    )
+    const { client } = await import(`./__generated__/${schema}/client.ts`)
+    // The output validator decodes `views` into a bigint, which JSON alone cannot carry.
+    expect(await client.posts.getPostsPostId.query({ postId: 1 })).toStrictEqual({
+      id: 1,
+      title: 'a',
+      author: { id: '00000000-0000-4000-8000-000000000000', name: 'n' },
+      views: 5n,
+    })
+    // The client leaves out an optional key passed as `undefined`, as JSON alone did: superjson
+    // would send it, and the validators of an optional key refuse one that is there and undefined.
+    await expect(client.posts.getPosts.query({ limit: undefined })).rejects.toMatchObject({
+      data: { code: 'NOT_IMPLEMENTED' },
+    })
   })
 
   it('does not annotate effect recursive schemas as Codec<any>', () => {

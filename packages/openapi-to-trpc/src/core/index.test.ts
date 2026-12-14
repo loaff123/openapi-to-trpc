@@ -5,6 +5,7 @@ import path from 'node:path'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import { Effect } from 'effect'
 import { parseOpenAPI } from 'oas-truth'
+import type { OpenAPI, Operation } from 'oas-truth'
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test'
 
 import { parseConfig } from '../config/index.js'
@@ -150,10 +151,11 @@ describe('makeFiles app router', () => {
     expect(code('routes/app.ts')).toContain('export const appRouter=t.router({')
     expect(code('routes/index.ts').split('\n')).toStrictEqual([
       "import {initTRPC} from '@trpc/server'",
+      "import superjson from 'superjson'",
       "import {appRouter as appRouter_} from './app'",
       "import {appsRouter} from './apps'",
       '',
-      'const t=initTRPC.create()',
+      'const t=initTRPC.create({transformer:superjson})',
       '',
       'export const appRouter=t.router({app:appRouter_,apps:appsRouter})',
     ])
@@ -308,6 +310,60 @@ describe('makeFiles imports', () => {
     )
   })
 
+  const teams: readonly (readonly [string, Operation])[] = [
+    [
+      'a response',
+      {
+        responses: {
+          '200': {
+            description: 'OK',
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/Team' } } },
+          },
+        },
+      },
+    ],
+    [
+      'a request body',
+      {
+        requestBody: {
+          content: {
+            'application/json': {
+              schema: { type: 'array', items: { $ref: '#/components/schemas/Team' } },
+            },
+          },
+        },
+        responses: { '204': { description: 'OK' } },
+      },
+    ],
+  ]
+
+  it.each(teams)('fails on a property superjson refuses to send in %s', (_, post) => {
+    const document: OpenAPI = {
+      openapi: '3.1.0',
+      info: { title: 'teams', version: '1.0.0' },
+      paths: { '/teams': { post } },
+      components: {
+        schemas: {
+          Team: {
+            type: 'object',
+            properties: { id: { type: 'integer' }, lead: { $ref: '#/components/schemas/Lead' } },
+          },
+          // A cycle through the schemas ends the search.
+          Lead: {
+            type: 'object',
+            properties: {
+              prototype: { type: 'string' },
+              team: { $ref: '#/components/schemas/Team' },
+            },
+          },
+        },
+      },
+    }
+    expect(() => makeFiles(document, config({}))).toThrow(
+      'POST /teams: the property "prototype" cannot be sent. superjson, the transformer of the generated appRouter and client, refuses the keys "__proto__", "constructor" and "prototype": rename the property.',
+    )
+  })
+
   it('imports every effect module a router names', () => {
     const files = makeFiles(
       {
@@ -346,10 +402,26 @@ describe('makeFiles client', () => {
   it('creates the client on the router type at a same-origin path', async () => {
     expect(await clientCode({})).toStrictEqual([
       "import {createTRPCClient,httpBatchLink} from '@trpc/client'",
+      "import {deserialize,serialize} from 'superjson'",
       '',
       "import type {appRouter} from './routes'",
       '',
-      'export const client=createTRPCClient<typeof appRouter>({links:[httpBatchLink({url:"/"})]})',
+      '/** An input without the keys whose value is `undefined`, which JSON alone never sent. */',
+      'function withoutUndefined(value:unknown,copies=new WeakMap<object,unknown>()):unknown{',
+      "if(value===null||typeof value!=='object')return value",
+      'const known=copies.get(value)',
+      'if(known!==undefined)return known',
+      'if(Array.isArray(value)){const items:unknown[]=[];copies.set(value,items);for(const item of value)items.push(withoutUndefined(item,copies));return items}',
+      'if(Object.getPrototypeOf(value)!==Object.prototype)return value',
+      'const copy:Record<string,unknown>={}',
+      'copies.set(value,copy)',
+      'for(const [key,item] of Object.entries(value)){if(item!==undefined)copy[key]=withoutUndefined(item,copies)}',
+      'return copy',
+      '}',
+      '',
+      'const transformer={serialize:(value:unknown)=>serialize(withoutUndefined(value)),deserialize}',
+      '',
+      'export const client=createTRPCClient<typeof appRouter>({links:[httpBatchLink({url:"/",transformer})]})',
     ])
   })
 
@@ -373,7 +445,7 @@ describe('makeFiles client', () => {
   ])('reads %j into the link url', async (client, url, lines) => {
     const code = await clientCode(client)
     expect(code?.at(-1)).toBe(
-      `export const client=createTRPCClient<typeof appRouter>({links:[httpBatchLink({url:${url}})]})`,
+      `export const client=createTRPCClient<typeof appRouter>({links:[httpBatchLink({url:${url},transformer})]})`,
     )
     expect(code).toStrictEqual(expect.arrayContaining(lines))
   })
@@ -382,7 +454,7 @@ describe('makeFiles client', () => {
     const code = await clientCode({ import: '@packages/server', credentials: 'include' })
     expect(code).toContain("import type {appRouter} from '@packages/server'")
     expect(code?.at(-1)).toBe(
-      'export const client=createTRPCClient<typeof appRouter>({links:[httpBatchLink({url:"/",fetch:(input,{signal,...init}={})=>fetch(input,{...init,...(signal&&{signal}),credentials:"include"})})]})',
+      'export const client=createTRPCClient<typeof appRouter>({links:[httpBatchLink({url:"/",transformer,fetch:(input,{signal,...init}={})=>fetch(input,{...init,...(signal&&{signal}),credentials:"include"})})]})',
     )
   })
 })
@@ -463,10 +535,11 @@ export const realTimeEventsRouter = t.router({
 })
 `)
     expect(read('index.ts')).toBe(`import { initTRPC } from '@trpc/server'
+import superjson from 'superjson'
 import { realTimeEventsRouter } from './real-time-events'
 import { userProfilesRouter } from './user-profiles'
 
-const t = initTRPC.create()
+const t = initTRPC.create({ transformer: superjson })
 
 export const appRouter = t.router({
   realTimeEvents: realTimeEventsRouter,
@@ -723,10 +796,11 @@ paths:
     await generate(value)
     expect(list()).toStrictEqual(['index-2.ts', 'index.ts', 'trpc-client-2.ts', 'trpc-client.ts'])
     expect(read('index.ts')).toBe(`import { initTRPC } from '@trpc/server'
+import superjson from 'superjson'
 import { IndexRouter } from './index-2'
 import { trpcClientRouter } from './trpc-client-2'
 
-const t = initTRPC.create()
+const t = initTRPC.create({ transformer: superjson })
 
 export const appRouter = t.router({ Index: IndexRouter, trpcClient: trpcClientRouter })
 `)

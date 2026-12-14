@@ -34,6 +34,14 @@ export function makeProcedures(openapi: OpenAPI, context: Context) {
           operation.requestBody,
         )
         const output = makeOutput(openapi, operation.responses)
+        const refused = [input, output]
+          .map((schema) => findRefusedKey(openapi, schema))
+          .find(Boolean)
+        if (refused !== undefined) {
+          throw new Error(
+            `${method.toUpperCase()} ${path}: the property ${JSON.stringify(refused)} cannot be sent. superjson, the transformer of the generated appRouter and client, refuses the keys "__proto__", "constructor" and "prototype": rename the property.`,
+          )
+        }
         const chain = [
           input && `.input(${validator(input)})`,
           output && `.output(${validator(output)})`,
@@ -52,6 +60,36 @@ export function makeProcedures(openapi: OpenAPI, context: Context) {
       },
     ),
   )
+}
+
+/** The keys superjson refuses to serialize, in an input or an output, at any depth. */
+const REFUSED = new Set(['__proto__', 'constructor', 'prototype'])
+
+/**
+ * The first property of a schema, or of a schema it refers to, that superjson refuses: such a
+ * procedure would throw on every call, so generating it fails instead. `seen` ends a cycle of
+ * `$ref`.
+ */
+function findRefusedKey(
+  openapi: OpenAPI,
+  schema: unknown,
+  seen = new Set<string>(),
+): string | undefined {
+  if (Array.isArray(schema)) {
+    return schema.map((item) => findRefusedKey(openapi, item, seen)).find(Boolean)
+  }
+  if (!isRecord(schema)) return undefined
+  const ref = schema.$ref
+  if (typeof ref === 'string') {
+    if (seen.has(ref)) return undefined
+    seen.add(ref)
+    return findRefusedKey(openapi, openapi.components?.schemas?.[schemaRefToName(ref)], seen)
+  }
+  const properties = schema.properties
+  const own = isRecord(properties)
+    ? Object.keys(properties).find((key) => REFUSED.has(key))
+    : undefined
+  return own ?? findRefusedKey(openapi, Object.values(schema), seen)
 }
 
 /** The names in order, one that is taken already numbered from 2 until it is free. */
@@ -82,19 +120,27 @@ function localRouterName(router: string) {
 }
 
 /**
- * The root router: every router under its name. The router of `/app` is exported as `appRouter`
- * from its own file, the name of the root router here, so it is imported as `appRouter_`.
+ * The `appRouter`, created with the superjson transformer: an output validator decodes an int64
+ * into a `bigint`, which `JSON.stringify` refuses, so the response could not be written without
+ * one. tRPC serializes with the transformer of the router it serves, so this is the one place
+ * that sets it, and the router files (the user's) are left as they are. It is superjson itself,
+ * not a wrapper: tRPC's `mergeRouters` compares transformers by identity, and the user's own
+ * routers name the same one.
+ *
+ * Every router is under its name. The router of `/app` is exported as `appRouter` from its own
+ * file, the name of the root router here, so it is imported as `appRouter_`.
  */
 export function makeAppRouter(routers: readonly RouterFile[]) {
   return [
     "import {initTRPC} from '@trpc/server'",
+    "import superjson from 'superjson'",
     ...routers.map(({ router, file }) =>
       router === 'app'
         ? `import {appRouter as ${localRouterName(router)}} from './${file}'`
         : `import {${localRouterName(router)}} from './${file}'`,
     ),
     '',
-    'const t=initTRPC.create()',
+    'const t=initTRPC.create({transformer:superjson})',
     '',
     `export const appRouter=t.router({${routers.map(({ router }) => `${router}:${localRouterName(router)}`).join(',')}})`,
   ].join('\n')
