@@ -4,7 +4,8 @@ import { defineConfig } from 'vite-plus'
 export default defineConfig({
   test: {
     // setup.ts generates __generated__ from specs/ for every validator library first; the suite
-    // then type-checks it with tsc and calls the routers through a tRPC caller.
+    // then holds it to the golden copy in expected/, type-checks it with tsc and calls the
+    // routers through a tRPC caller.
     include: ['*.test.ts'],
     exclude: ['**/node_modules/**'],
     globalSetup: ['./setup.ts'],
@@ -12,7 +13,8 @@ export default defineConfig({
   },
   lint: {
     // Generator output is checked by tsc inside the suite, against its own tsconfig.json.
-    ignorePatterns: ['**/node_modules/**', '__generated__/**'],
+    // expected/ is the golden copy of it: the generator's words, formatted by the generator.
+    ignorePatterns: ['**/node_modules/**', '__generated__/**', 'expected/**'],
     // Setting `plugins` replaces oxlint's default list — restate the defaults, then add
     // import, promise, node, jsdoc and vitest (every source here is test code or its harness),
     // and jest for the rules vitest's plugin has no counterpart of.
@@ -170,14 +172,17 @@ export default defineConfig({
       'custom/no-dangling-doc-reference': 'error',
       // Purpose: catch a condition that is always true, which hides the assertion behind it.
       //          `any` stays allowed as a condition, as `any` is allowed here.
+      //          A value that may be missing is compared with `undefined` or `null`, as in
+      //          packages/openapi-to-trpc.
       // NG:      if (result) expect(result.data).toBe('x')   // a safeParse result is an object
       // OK:      if (result.success) expect(result.data).toBe('x')
       'typescript/strict-boolean-expressions': [
         'error',
         {
           allowAny: true,
-          allowNullableBoolean: true,
-          allowNullableString: true,
+          allowNullableBoolean: false,
+          allowNullableString: false,
+          allowNullableObject: false,
           allowNumber: false,
         },
       ],
@@ -500,6 +505,6 @@ export default defineConfig({
     },
   },
   fmt: {
-    ignorePatterns: ['**/node_modules/**', '__generated__/**'],
+    ignorePatterns: ['**/node_modules/**', '__generated__/**', 'expected/**'],
   },
 })

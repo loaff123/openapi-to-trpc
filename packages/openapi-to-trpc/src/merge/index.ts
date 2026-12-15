@@ -15,8 +15,6 @@ import {
 import type { Source } from '../helper/syntax.js'
 import { applyEdits, skipTrivia } from '../utils/index.js'
 
-const RESOLVERS = new Set(['query', 'mutation', 'subscription'])
-
 /** The procedure calls the generator owns: they come from the OpenAPI document. */
 const CONTRACT = ['input', 'output'] as const
 
@@ -212,16 +210,6 @@ function commaEnd({ source }: Router, property: Node) {
   return source.code.charAt(next) === ',' ? next + 1 : undefined
 }
 
-/**
- * Where the trivia before `property` begins: the end of the comma before it, or of the brace
- * that opens the object, so that removing the property takes its comments with it.
- */
-function fullStart(router: Router, property: ObjectExpression['properties'][number]) {
-  const previous = router.object.properties[router.object.properties.indexOf(property) - 1]
-  const opened = router.object.start + 1
-  return previous === undefined ? opened : (commaEnd(router, previous) ?? opened)
-}
-
 function mergeProcedures(prev: Router, next: Router): readonly Edit[] {
   const generated = new Map(findProcedures(next).map((procedure) => [procedure.name, procedure]))
   const procedures = findProcedures(prev)
@@ -242,14 +230,20 @@ function mergeProcedures(prev: Router, next: Router): readonly Edit[] {
   const separator = last !== undefined && commaEnd(prev, last) === undefined ? ',' : ''
   const close = prev.object.end - 1
   return [
-    ...Array.from(removed, (property) => ({
-      start: fullStart(prev, property),
-      end: commaEnd(prev, property) ?? property.end,
-      text: '',
-    })),
+    ...Array.from(removed, (property) => {
+      // Removed from where the trivia before it begins — the end of the comma before it, or of
+      // the brace that opens the object — so that its comments go with it.
+      const previous = prev.object.properties[prev.object.properties.indexOf(property) - 1]
+      const opened = prev.object.start + 1
+      return {
+        start: previous === undefined ? opened : (commaEnd(prev, previous) ?? opened),
+        end: commaEnd(prev, property) ?? property.end,
+        text: '',
+      }
+    }),
     ...procedures.flatMap((procedure) => {
       const update = generated.get(procedure.name)
-      return update ? updateContract(procedure, update) : []
+      return update === undefined ? [] : updateContract(procedure, update)
     }),
     ...(added.length > 0
       ? [{ start: close, end: close, text: `${separator}${added.join(',')}` }]
@@ -259,13 +253,16 @@ function mergeProcedures(prev: Router, next: Router): readonly Edit[] {
 
 /** Replace, remove or add the `.input()` / `.output()` links of an existing procedure. */
 function updateContract(prev: Procedure, next: Procedure): readonly Edit[] {
+  // A link the generated procedure no longer has is replaced by nothing.
   const replaced = CONTRACT.flatMap((method) => {
     const link = prev.contract.get(method)
-    return link ? [{ ...link, text: next.contract.get(method)?.text ?? '' }] : []
+    const update = next.contract.get(method)
+    return link === undefined ? [] : [{ ...link, text: update === undefined ? '' : update.text }]
   })
-  const missing = CONTRACT.filter((method) => !prev.contract.has(method))
-    .map((method) => next.contract.get(method)?.text ?? '')
-    .join('')
+  const missing = CONTRACT.flatMap((method) => {
+    const link = next.contract.get(method)
+    return prev.contract.has(method) || link === undefined ? [] : [link.text]
+  }).join('')
   return missing === ''
     ? replaced
     : [...replaced, { start: prev.resolverStart, end: prev.resolverStart, text: missing }]
@@ -276,7 +273,7 @@ function findProcedures({ source, object }: Router): readonly Procedure[] {
   return object.properties.flatMap((property) => {
     if (!isPropertyAssignment(property) || !isMethodCall(property.value)) return []
     const { callee } = property.value
-    return RESOLVERS.has(callee.property.name)
+    return ['query', 'mutation', 'subscription'].includes(callee.property.name)
       ? [
           {
             name: nameOf(source, property),

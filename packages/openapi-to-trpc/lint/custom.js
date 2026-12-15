@@ -1,7 +1,8 @@
 // Repo-specific convention plugin (an oxlint JS plugin using the alpha ESLint-compatible API).
 // It reads the meaning of an initializer from the AST, which a glob cannot express. The rules
-// are nakita628/hono-takibi's plugin, less the ones that describe its own layers, and two of this
-// repository's own (`require-test-file`, `documented-export`):
+// are those of nakita628/hono-takibi's plugin, kept to the ones this package can hold, with
+// `no-single-use-type` and `no-import-alias` of nakita628/wakusei and two of this repository's
+// own (`require-test-file`, `documented-export`):
 //   custom/effect-gen-return   every `Effect.gen` is written as
 //                              `function name(...) { return Effect.gen(function* () { ... }) }`
 //                              (a trailing `.pipe(...)` is allowed for scoping / recovery)
@@ -12,6 +13,22 @@
 //   custom/function-declaration a module-level function is a `function` declaration, not an
 //                              anonymous function bound to a const (an annotated const keeps its
 //                              contextual type and is allowed)
+//   custom/no-single-use-wrapper a private module-level function whose body is three lines
+//                              or fewer and that is named in one place is written where it is
+//                              used. A type guard and an Effect program each keep their name; a
+//                              comment does not
+//   custom/no-single-use-type  a private type alias of one short line that is named in one place is
+//                              written where it is used
+//   custom/no-single-use-constant a private module-level constant of three lines or fewer
+//                              that is named in one place is written where it is used; a
+//                              number keeps its name
+//   custom/no-constant-function a private module-level function that takes nothing is a
+//                              value: a const, or the expression where it is used
+//   custom/no-import-alias     a module-level constant does not rename an import
+//                              (`const layer = NodeFileSystem.layer`): the import is named
+//                              where it is used
+//   custom/no-empty-string-fallback `value ?? ''` never appears: a missing value stays missing, and is
+//                              asked for where it is read
 //   custom/predicate-is-name   a pure boolean predicate reads as a question: `is*`,
 //                              `has*` or `can*`
 //   custom/no-effect-run       `Effect.runPromise` and friends appear only where the program
@@ -40,9 +57,9 @@
 //                              `CONTRIBUTING.md`) names one that exists, beside the file or in a
 //                              directory above it up to the repository root. A reason that
 //                              points at a document nobody can open is no reason
-//   custom/no-effect-context   `Context` of effect is never imported: this package declares no
-//                              service of its own. A function is given what it needs as an
-//                              argument, and reads the platform's services (`FileSystem`)
+//   custom/no-effect-context   `Context` of effect is imported in `src/context` only, the one
+//                              place a service is declared. Anywhere else a function is given
+//                              what it needs as an argument, or reads a service of that layer
 //   custom/standalone-function a function of `src/utils` stands alone: the module imports
 //                              nothing, declares nothing but exported functions, and none of
 //                              them calls another. What needs a constant, a type of a
@@ -62,20 +79,14 @@ import path from 'node:path'
 
 import MANIFEST from '../package.json' with { type: 'json' }
 
-const TEST_FILE = /\.test\.tsx?$/u
-const SHIPPED_FILE = /(?:^|\/)src\//u
-// camelCase, PascalCase or UPPER_SNAKE_CASE. A leading `_` marks a binding that is taken out
-// of a rest pattern and not read, and a leading `$` is how OpenAPI spells `$ref`.
-const IDENTIFIER_CASE =
-  /^[_$]?(?:[a-z][A-Za-z0-9]*|[A-Z][A-Za-z0-9]*|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)?$/u
 const DECLARED = new Set([
   ...Object.keys(MANIFEST.dependencies),
   ...Object.keys(MANIFEST.peerDependencies ?? {}),
   ...Object.keys(MANIFEST.optionalDependencies ?? {}),
 ])
-const BUILTINS = new Set(builtinModules)
-const PREDICATE_PREFIX = /^(?:is|has|can)[A-Z]/u
-const PASCAL_CASE = /^[A-Z][A-Za-z0-9]*$/u
+// The lines a returned expression, or a type, may span and still be a step to write where it is
+// used. A longer one has a name of its own, even when it is one `return`.
+const WRAPPER_MAX_LINES = 3
 const EFFECT_RUNNERS = new Set([
   'runPromise',
   'runPromiseExit',
@@ -119,17 +130,12 @@ const PARTIAL_QUESTIONS = new Set([
   'has',
 ])
 
-// A Markdown file named in prose: `README.md`, `../../README.md`, `apps/todo/README.md`.
-// URLs are taken out first: the page a link names is not a file of this repository.
-const URL_IN_TEXT = /\bhttps?:\/\/\S+/gu
-const MARKDOWN_REFERENCE = /(?<![\w./-])(?:\.{1,2}\/)?[\w-]+(?:\/[\w.-]+)*\.md(?![\w-])/gu
-
 function filenameOf(context) {
   return context.filename ?? context.getFilename?.() ?? ''
 }
 
 function isTestPath(filename) {
-  return TEST_FILE.test(filename)
+  return /\.test\.tsx?$/u.test(filename)
 }
 
 // The directories a reference may be read against: the file's own and every one above it,
@@ -146,16 +152,6 @@ function searchDirectoriesOf(filename) {
   }
 }
 
-/** The package a bare specifier names: `@scope/name/sub` is `@scope/name`, `name/sub` is `name`. */
-function packageOf(specifier) {
-  const segments = specifier.split('/')
-  return specifier.startsWith('@') ? segments.slice(0, 2).join('/') : segments[0]
-}
-
-function isBareSpecifier(specifier) {
-  return !specifier.startsWith('.') && !specifier.startsWith('/') && !specifier.startsWith('node:')
-}
-
 /** Every identifier a binding pattern declares. */
 function bindingsOf(pattern) {
   if (!pattern) return []
@@ -170,14 +166,6 @@ function bindingsOf(pattern) {
     )
   }
   return []
-}
-
-function isExpectCall(node) {
-  return (
-    node.type === 'CallExpression' &&
-    node.callee.type === 'Identifier' &&
-    node.callee.name === 'expect'
-  )
 }
 
 /** The partial question an `expect(...)` argument asks, if it asks one: `includes`, `some`, ... */
@@ -258,12 +246,50 @@ function declarationOf(statement) {
   return statement.type === 'ExportNamedDeclaration' ? statement.declaration : statement
 }
 
-function isAnonymousFunctionInit(init) {
-  return (
-    init !== null &&
-    init !== undefined &&
-    (init.type === 'ArrowFunctionExpression' || init.type === 'FunctionExpression')
-  )
+// The call a `.pipe(...)` chain starts from: `Effect.gen(...).pipe(a).pipe(b)` is `Effect.gen(...)`.
+function pipeSource(node) {
+  return node.type === 'CallExpression' &&
+    node.callee.type === 'MemberExpression' &&
+    !node.callee.computed &&
+    node.callee.property.name === 'pipe'
+    ? pipeSource(node.callee.object)
+    : node
+}
+
+// Whether an identifier names a binding, not a member or a key that happens to be spelled alike.
+function isBindingReference(node) {
+  const { parent } = node
+  if (parent.type === 'FunctionDeclaration' && parent.id === node) return false
+  if (parent.type === 'MemberExpression' && parent.property === node && !parent.computed) {
+    return false
+  }
+  return !(parent.type === 'Property' && parent.key === node && !parent.shorthand)
+}
+
+// Whether a line count is short enough to be written where it is used.
+function isShort({ start, end }) {
+  return end.line - start.line < WRAPPER_MAX_LINES
+}
+
+/**
+ * Whether a top-level statement is a private function whose body, down to the value it returns,
+ * is short. A type guard narrows only as a function, and an Effect program is a named function
+ * by `effect-gen-return`.
+ */
+function isShortWrapper(statement) {
+  if (statement.type !== 'FunctionDeclaration' || !statement.id) return false
+  const { body } = statement.body
+  const last = body.at(-1)
+  if (last?.type !== 'ReturnStatement' || !last.argument) return false
+  if (!isShort({ start: body[0].loc.start, end: last.loc.end })) return false
+  if (statement.returnType?.typeAnnotation?.type === 'TSTypePredicate') return false
+  const source = pipeSource(last.argument)
+  return !(source.type === 'CallExpression' && effectMember(source.callee) === 'gen')
+}
+
+// The import a member chain starts from: `NodeFileSystem.layer` is `NodeFileSystem`.
+function memberRoot(node) {
+  return node?.type === 'MemberExpression' && !node.computed ? memberRoot(node.object) : node
 }
 
 // A function whose every `return` yields a boolean literal or a comparison — the shape a
@@ -293,7 +319,7 @@ function isBooleanExpression(node) {
   return false
 }
 
-export default {
+const plugin = {
   meta: { name: 'custom' },
   rules: {
     'effect-gen-return': {
@@ -351,14 +377,14 @@ export default {
         }
       },
     },
-    // Purpose: this package declares no `Context` service. A function is given what it needs
-    //          as an argument, and reads the services of the platform it runs on.
-    // NG:      import { Context, Effect } from 'effect'
+    // Purpose: `src/context` is the one place a `Context` service is declared. Anywhere else a
+    //          function is given what it needs as an argument, or reads a service of that layer.
+    // NG:      import { Context, Effect } from 'effect'             // outside src/context
     // NG:      import * as Context from 'effect/Context'
-    // OK:      function emit(file: GeneratedFile, options: FormatConfig | undefined) { ... }
-    // OK:      const fs = yield* FileSystem.FileSystem
+    // OK:      function fmt(input: string, config: FormatConfig) { ... }
+    // OK:      const write = yield* WriteOptions                    // from '../context/index.js'
     'no-effect-context': {
-      meta: { docs: { description: '`Context` of effect is not imported' } },
+      meta: { docs: { description: '`Context` of effect is imported only in `src/context`' } },
       create(context) {
         return {
           ImportDeclaration(node) {
@@ -373,7 +399,7 @@ export default {
               context.report({
                 node,
                 message:
-                  'This package declares no `Context` service. Take the value as a parameter, or read a service of the platform (`FileSystem`).',
+                  'A `Context` service is declared in `src/context` only. Take the value as a parameter, or read a service of that layer.',
               })
             }
           },
@@ -525,7 +551,8 @@ export default {
                 (declarator) =>
                   declarator.id.type === 'Identifier' &&
                   !declarator.id.typeAnnotation &&
-                  isAnonymousFunctionInit(declarator.init),
+                  (declarator.init?.type === 'ArrowFunctionExpression' ||
+                    declarator.init?.type === 'FunctionExpression'),
               )
             for (const declarator of declarators) {
               context.report({
@@ -533,6 +560,234 @@ export default {
                 message: `Declare \`${declarator.id.name}\` as \`function ${declarator.id.name}(...) { ... }\`. A named declaration reads as what it is, hoists, and shows up by name in stack traces; an anonymous function bound to a const is only warranted when the const carries a contextual type annotation.`,
               })
             }
+          },
+        }
+      },
+    },
+    // Purpose: keep a short step where it is used. A private function whose body is three
+    //          lines or fewer and that is named in one place gives the reader a jump and
+    //          nothing else, whether it is one expression or a statement and a return. What a
+    //          comment above it said is said above the expression. A type guard narrows only as
+    //          a function, and an Effect program is a named function by `effect-gen-return`.
+    // NG:      function makeFullPath(base: string, path: string) { return `${base}${path}` }
+    //          const fullPath = makeFullPath(options.basePath, samplePath)
+    // NG:      /** Headers curl sets by itself. */
+    //          function isReservedHeader(name: string) { return RESERVED.includes(name) }
+    //          headers.filter(isReservedHeader)
+    // OK:      const fullPath = `${options.basePath}${samplePath}`
+    // OK:      // Headers curl sets by itself.
+    //          headers.filter((name) => RESERVED.includes(name))
+    // OK:      function isParameter(value: unknown): value is Parameter { return isRecord(value) }
+    // OK:      function load(path: string) { return Effect.gen(function* () { ... }) }
+    'no-single-use-wrapper': {
+      meta: {
+        docs: {
+          description: 'a short private function used once is written inline',
+        },
+      },
+      create(context) {
+        if (isTestPath(filenameOf(context))) return {}
+        const wrappers = new Map()
+        const uses = new Map()
+        return {
+          Program(node) {
+            for (const statement of node.body) {
+              if (isShortWrapper(statement)) {
+                wrappers.set(statement.id.name, statement.id)
+              }
+            }
+          },
+          Identifier(node) {
+            if (!isBindingReference(node)) return
+            uses.set(node.name, (uses.get(node.name) ?? 0) + 1)
+          },
+          'Program:exit'() {
+            for (const [name, id] of wrappers) {
+              if (uses.get(name) === 1) {
+                context.report({
+                  node: id,
+                  message: `\`${name}\` is short and is used in one place: write it there. What the name or its comment says goes in a comment above the expression.`,
+                })
+              }
+            }
+          },
+        }
+      },
+    },
+    // Purpose: keep a type that is one short line where it is used, as `no-single-use-wrapper`
+    //          keeps an expression. A private alias named in one place gives the reader a
+    //          jump and nothing else, with or without a comment above it.
+    // NG:      type Style = { readonly fullySpecified: boolean }
+    //          function writeFile(path: string, style: Style) { ... }
+    // OK:      function writeFile(path: string, style: { readonly fullySpecified: boolean }) { ... }
+    'no-single-use-type': {
+      meta: { docs: { description: 'a short private type used once is written inline' } },
+      create(context) {
+        if (isTestPath(filenameOf(context))) return {}
+        const aliases = new Map()
+        const uses = new Map()
+        return {
+          Program(node) {
+            const short = node.body.filter(
+              (statement) =>
+                statement.type === 'TSTypeAliasDeclaration' &&
+                !statement.typeParameters &&
+                isShort(statement.typeAnnotation.loc),
+            )
+            for (const statement of short) aliases.set(statement.id.name, statement.id)
+          },
+          Identifier(node) {
+            if (node.parent.type === 'TSTypeAliasDeclaration' && node.parent.id === node) return
+            if (!isBindingReference(node)) return
+            uses.set(node.name, (uses.get(node.name) ?? 0) + 1)
+          },
+          'Program:exit'() {
+            for (const [name, id] of aliases) {
+              if (uses.get(name) === 1) {
+                context.report({
+                  node: id,
+                  message: `\`${name}\` is one short type and is used in one place: write the type there.`,
+                })
+              }
+            }
+          },
+        }
+      },
+    },
+    // Purpose: keep a short value where it is used, as `no-single-use-wrapper` keeps a step. A
+    //          private constant of three lines or fewer that is named in one place gives the
+    //          reader a jump and nothing else; what its comment said goes above the expression.
+    //          A number keeps its name: a bare one says nothing (`no-magic-numbers`).
+    // NG:      const METHODS = ['get', 'put', 'post', 'delete', 'patch']
+    //          METHODS.flatMap((method) => ...)
+    // OK:      ['get', 'put', 'post', 'delete', 'patch'].flatMap((method) => ...)
+    // OK:      const MAX_FILES = 256
+    'no-single-use-constant': {
+      meta: { docs: { description: 'a short private constant used once is written inline' } },
+      create(context) {
+        if (isTestPath(filenameOf(context))) return {}
+        const constants = new Map()
+        const uses = new Map()
+        return {
+          Program(node) {
+            const short = node.body.filter(
+              (statement) =>
+                statement.type === 'VariableDeclaration' &&
+                statement.declarations.length === 1 &&
+                statement.declarations[0].id.type === 'Identifier' &&
+                statement.declarations[0].init &&
+                typeof statement.declarations[0].init.value !== 'number' &&
+                isShort(statement.loc),
+            )
+            for (const { declarations } of short) {
+              constants.set(declarations[0].id.name, declarations[0].id)
+            }
+          },
+          Identifier(node) {
+            if (node.parent.type === 'VariableDeclarator' && node.parent.id === node) return
+            if (!isBindingReference(node)) return
+            uses.set(node.name, (uses.get(node.name) ?? 0) + 1)
+          },
+          'Program:exit'() {
+            for (const [name, id] of constants) {
+              if (uses.get(name) === 1) {
+                context.report({
+                  node: id,
+                  message: `\`${name}\` is short and is used in one place: write the value there. What the name or its comment says goes in a comment above the expression.`,
+                })
+              }
+            }
+          },
+        }
+      },
+    },
+    // Purpose: keep a value a value. A private function that takes nothing returns the same
+    //          thing every time it is called: it is a const, or the expression where it is used.
+    //          An Effect program is a named function by `effect-gen-return`.
+    // NG:      function makeSplitFilter() { return Schema.makeFilter(...) }
+    //          Schema.Struct(fields).check(makeSplitFilter())
+    // OK:      const splitFilter = Schema.makeFilter(...)
+    // OK:      function load() { return Effect.gen(function* () { ... }) }
+    'no-constant-function': {
+      meta: { docs: { description: 'a private function that takes nothing is a const' } },
+      create(context) {
+        if (isTestPath(filenameOf(context))) return {}
+        return {
+          Program(node) {
+            const constants = node.body.filter((statement) => {
+              if (statement.type !== 'FunctionDeclaration' || statement.params.length > 0) {
+                return false
+              }
+              const last = statement.body.body.at(-1)
+              if (last?.type !== 'ReturnStatement' || !last.argument) return true
+              const source = pipeSource(last.argument)
+              return !(source.type === 'CallExpression' && effectMember(source.callee) === 'gen')
+            })
+            for (const statement of constants) {
+              context.report({
+                node: statement.id,
+                message: `\`${statement.id.name}\` takes nothing, so it is a value: declare it as a const, or write the expression where it is used.`,
+              })
+            }
+          },
+        }
+      },
+    },
+    // Purpose: name a value of a package where it is used. A module-level constant that only
+    //          renames an import is one more name for the same thing.
+    // NG:      export const fileSystemLayer = NodeFileSystem.layer
+    // OK:      Effect.provide(NodeFileSystem.layer)
+    'no-import-alias': {
+      meta: { docs: { description: 'a module-level constant does not rename an import' } },
+      create(context) {
+        if (isTestPath(filenameOf(context))) return {}
+        return {
+          Program(node) {
+            const imported = new Set(
+              node.body.flatMap((statement) =>
+                statement.type === 'ImportDeclaration'
+                  ? statement.specifiers.map((specifier) => specifier.local.name)
+                  : [],
+              ),
+            )
+            const renames = node.body
+              .map((statement) => declarationOf(statement))
+              .filter((declaration) => declaration?.type === 'VariableDeclaration')
+              .flatMap((declaration) => declaration.declarations)
+              .filter((declarator) => {
+                if (declarator.id.type !== 'Identifier' || declarator.id.typeAnnotation) {
+                  return false
+                }
+                const root = memberRoot(declarator.init)
+                return root?.type === 'Identifier' && imported.has(root.name)
+              })
+            for (const declarator of renames) {
+              context.report({
+                node: declarator.id,
+                message: `\`${declarator.id.name}\` only renames \`${context.sourceCode.getText(declarator.init)}\`: write that where it is used.`,
+              })
+            }
+          },
+        }
+      },
+    },
+    // Purpose: keep a missing value missing. An empty string in its place hands the question
+    //          to whoever reads it next, who can no longer tell the two apart.
+    // NG:      const basePath = config.basePath ?? ''
+    // OK:      const { basePath } = config   // and ask `basePath !== undefined` where it is read
+    'no-empty-string-fallback': {
+      meta: { docs: { description: 'a missing value is not turned into an empty string' } },
+      create(context) {
+        if (isTestPath(filenameOf(context))) return {}
+        return {
+          LogicalExpression(node) {
+            if (node.operator !== '??') return
+            if (node.right.type !== 'Literal' || node.right.value !== '') return
+            context.report({
+              node: node.right,
+              message:
+                "Do not replace a missing value with `''`. Ask for it where it is read (`value !== undefined`), or pass it on as it is so the receiver handles it by type.",
+            })
           },
         }
       },
@@ -547,7 +802,7 @@ export default {
             if (name === null || !EFFECT_RUNNERS.has(name)) return
             context.report({
               node,
-              message: `\`Effect.${name}\` ends the program here. Return the Effect instead and let the caller run it — the only places that may run one are where an Effect meets something that is not one (the Vite plugin's hooks, the test helpers), and those are exempted by path.`,
+              message: `\`Effect.${name}\` ends the program here. Return the Effect instead and let the caller run it — the only places that may run one are where an Effect meets something that is not one (the tests), and those are exempted by path.`,
             })
           },
         }
@@ -577,7 +832,7 @@ export default {
       create(context) {
         return {
           TSTypeAliasDeclaration(node) {
-            if (!node.id || PASCAL_CASE.test(node.id.name)) return
+            if (!node.id || /^[A-Z][A-Za-z0-9]*$/u.test(node.id.name)) return
             context.report({
               node: node.id,
               message: `Name the type \`${node.id.name}\` in PascalCase, the way every other type here is written.`,
@@ -597,7 +852,12 @@ export default {
       create(context) {
         if (isTestPath(filenameOf(context))) return {}
         function check(identifiers) {
-          for (const identifier of identifiers.filter(({ name }) => !IDENTIFIER_CASE.test(name))) {
+          // camelCase, PascalCase or UPPER_SNAKE_CASE. A leading `_` marks a binding that is
+          // taken out of a rest pattern and not read, and a leading `$` is how OpenAPI spells
+          // `$ref`.
+          const cased =
+            /^[_$]?(?:[a-z][A-Za-z0-9]*|[A-Z][A-Za-z0-9]*|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)?$/u
+          for (const identifier of identifiers.filter(({ name }) => !cased.test(name))) {
             context.report({
               node: identifier,
               message: `Name \`${identifier.name}\` in camelCase (PascalCase for a schema or a class, UPPER_SNAKE_CASE for a module constant). An underscore inside a name is the casing of another language, and one at either end promises a privacy JavaScript does not keep.`,
@@ -629,15 +889,19 @@ export default {
       meta: { docs: { description: 'shipped code imports only declared dependencies' } },
       create(context) {
         const filename = filenameOf(context)
-        if (isTestPath(filename) || !SHIPPED_FILE.test(filename.replaceAll('\\', '/'))) return {}
+        if (isTestPath(filename) || !/(?:^|\/)src\//u.test(filename.replaceAll('\\', '/'))) {
+          return {}
+        }
         function check(source) {
           if (source?.type !== 'Literal' || typeof source.value !== 'string') return
-          if (!isBareSpecifier(source.value)) return
-          const name = packageOf(source.value)
+          if (['.', '/', 'node:'].some((prefix) => source.value.startsWith(prefix))) return
+          // The package a bare specifier names: `@scope/name/sub` is `@scope/name`.
+          const segments = source.value.split('/')
+          const name = source.value.startsWith('@') ? segments.slice(0, 2).join('/') : segments[0]
           if (DECLARED.has(name)) return
           context.report({
             node: source,
-            message: BUILTINS.has(name)
+            message: builtinModules.includes(name)
               ? `Import the Node built-in as \`node:${source.value}\`.`
               : `\`${name}\` is not a \`dependency\` or \`peerDependency\` of package.json, so it is not installed where this package is. Declare it, or keep the import out of \`src\`.`,
           })
@@ -668,7 +932,7 @@ export default {
         if (!isTestPath(filenameOf(context))) return {}
         return {
           CallExpression(node) {
-            if (isExpectCall(node)) {
+            if (node.callee.type === 'Identifier' && node.callee.name === 'expect') {
               const question = partialQuestionOf(node.arguments[0])
               if (question) {
                 context.report({
@@ -707,12 +971,17 @@ export default {
           Program() {
             const directories = searchDirectoriesOf(filename)
             for (const comment of context.sourceCode.getAllComments()) {
-              const text = comment.value.replaceAll(URL_IN_TEXT, '')
-              const missing = text.match(MARKDOWN_REFERENCE)?.filter(
-                (reference) =>
-                  // oxlint-disable-next-line node/no-sync -- a rule visitor is synchronous; oxlint cannot await it
-                  !directories.some((directory) => existsSync(path.join(directory, reference))),
-              )
+              // A Markdown file named in prose: `README.md`, `../../README.md`,
+              // `apps/todo/README.md`. URLs are taken out first: the page a link names is not
+              // a file of this repository.
+              const text = comment.value.replaceAll(/\bhttps?:\/\/\S+/gu, '')
+              const missing = text
+                .match(/(?<![\w./-])(?:\.{1,2}\/)?[\w-]+(?:\/[\w.-]+)*\.md(?![\w-])/gu)
+                ?.filter(
+                  (reference) =>
+                    // oxlint-disable-next-line node/no-sync -- a rule visitor is synchronous; oxlint cannot await it
+                    !directories.some((directory) => existsSync(path.join(directory, reference))),
+                )
               for (const reference of missing ?? []) {
                 context.report({
                   loc: comment.loc,
@@ -730,7 +999,9 @@ export default {
         if (isTestPath(filenameOf(context))) return {}
         return {
           FunctionDeclaration(node) {
-            if (!node.id || PREDICATE_PREFIX.test(node.id.name) || !returnsBoolean(node)) return
+            if (!node.id || /^(?:is|has|can)[A-Z]/u.test(node.id.name) || !returnsBoolean(node)) {
+              return
+            }
             context.report({
               node: node.id,
               message: `\`${node.id.name}\` answers a yes/no question, so name it \`is\`/\`has\`/\`can\` — e.g. \`is${node.id.name[0].toUpperCase()}${node.id.name.slice(1)}\` — and the call site reads as the question it asks.`,
@@ -741,3 +1012,6 @@ export default {
     },
   },
 }
+
+// oxlint-disable-next-line import/no-default-export -- oxlint loads a plugin through its default export
+export default plugin
