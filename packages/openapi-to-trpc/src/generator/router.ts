@@ -1,6 +1,7 @@
 import { isRecord, schemaRefToName } from 'oas-truth'
 import type { OpenAPI, Operation, Parameter, Reference, RequestBody, Schema } from 'oas-truth'
 
+import { capitalize, toKebabCase, uniqueNames, words } from '../utils/index.js'
 import type { Context } from './components.js'
 import { LIBRARIES } from './library.js'
 
@@ -14,7 +15,10 @@ const METHODS = ['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'tr
  * (`/groups/{id}/epics` and `/groups/{id}/-/epics`, `/users/{id}` and `/users/id`) keep it for
  * the first in document order and number the others (`getGroupsIdEpics2`).
  */
-export function makeProcedures(openapi: OpenAPI, context: Context) {
+export function makeProcedures(
+  openapi: OpenAPI,
+  context: Context,
+): ReadonlyMap<string, readonly string[]> {
   const validator = (schema: Schema) =>
     LIBRARIES[context.library].standard(context.adapter.toExpression(schema))
   const paths = openapi.paths ?? {}
@@ -55,7 +59,7 @@ export function makeProcedures(openapi: OpenAPI, context: Context) {
     Array.from(
       Map.groupBy(procedures, (p) => p.router),
       ([router, list]) => {
-        const names = makeUniqueNames(list.map((p) => p.name))
+        const names = uniqueNames(list.map((p) => p.name))
         return [router, list.map((p, index) => `${names[index] ?? p.name}:t.procedure${p.chain}`)]
       },
     ),
@@ -85,21 +89,11 @@ function findRefusedKey(
     seen.add(ref)
     return findRefusedKey(openapi, openapi.components?.schemas?.[schemaRefToName(ref)], seen)
   }
-  const properties = schema.properties
+  const { properties } = schema
   const own = isRecord(properties)
     ? Object.keys(properties).find((key) => REFUSED.has(key))
     : undefined
   return own ?? findRefusedKey(openapi, Object.values(schema), seen)
-}
-
-/** The names in order, one that is taken already numbered from 2 until it is free. */
-function makeUniqueNames(names: readonly string[]) {
-  // Every name added is new to the set, so the set keeps one entry per name, in order.
-  const unique = names.reduce((taken, name) => {
-    const candidates = [name, ...Array.from(taken, (_, index) => `${name}${index + 2}`)]
-    return taken.add(candidates.find((candidate) => !taken.has(candidate)) ?? name)
-  }, new Set<string>())
-  return [...unique]
 }
 
 /** A key of `paths` that holds a path item: the others are specification extensions (`x-...`). */
@@ -107,7 +101,8 @@ function isPath(key: string): key is `/${string}` {
   return key.startsWith('/')
 }
 
-export function makeRouter(router: string, procedures: readonly string[]) {
+/** The body of a router file: `t`, and the router `router` of its procedures. */
+export function makeRouter(router: string, procedures: readonly string[]): string {
   return `const t=initTRPC.create()\n\nexport const ${router}Router=t.router({${procedures.join(',')}})`
 }
 
@@ -130,7 +125,7 @@ function localRouterName(router: string) {
  * Every router is under its name. The router of `/app` is exported as `appRouter` from its own
  * file, the name of the root router here, so it is imported as `appRouter_`.
  */
-export function makeAppRouter(routers: readonly RouterFile[]) {
+export function makeAppRouter(routers: readonly RouterFile[]): string {
   return [
     "import {initTRPC} from '@trpc/server'",
     "import superjson from 'superjson'",
@@ -156,7 +151,7 @@ export function makeAppRouter(routers: readonly RouterFile[]) {
 export function makeRouterFileNames(
   routers: readonly string[],
   fileNameCase: 'kebab-case' | 'camelCase',
-) {
+): ReadonlyMap<string, string> {
   return new Map(
     routers.map((router) => {
       const kebab = fileNameCase === 'kebab-case' ? toKebabCase(router) : ''
@@ -165,16 +160,11 @@ export function makeRouterFileNames(
   )
 }
 
-function toKebabCase(name: string) {
-  return name
-    .replaceAll(/[^0-9A-Za-z]+/gu, '-')
-    .replaceAll(/([a-z0-9])([A-Z])/gu, '$1-$2')
-    .replaceAll(/([A-Z])([A-Z][a-z])/gu, '$1-$2')
-    .replaceAll(/^-+|-+$/gu, '')
-    .toLowerCase()
-}
-
-export function makeRouterTypes(appRouter: string) {
+/**
+ * The types module: what each procedure of the `appRouter` takes and answers, inferred from
+ * the router type imported from `appRouter`.
+ */
+export function makeRouterTypes(appRouter: string): string {
   return `import type {inferRouterInputs,inferRouterOutputs} from '@trpc/server'
 import type {appRouter} from '${appRouter}'
 
@@ -182,36 +172,43 @@ export type RouterInputs=inferRouterInputs<typeof appRouter>
 export type RouterOutputs=inferRouterOutputs<typeof appRouter>`
 }
 
-function makeInput(
-  openapi: OpenAPI,
-  parameters: readonly (Parameter | Reference)[],
-  requestBody: RequestBody | Reference | undefined,
-): Schema | undefined {
+/**
+ * The path and query parameters of an operation, each `$ref` followed. An operation-level
+ * parameter overrides a path-level one with the same location and name.
+ */
+function resolveParameters(openapi: OpenAPI, parameters: readonly (Parameter | Reference)[]) {
   const resolved = parameters.flatMap((p) => {
     const param = p.$ref ? openapi.components?.parameters?.[schemaRefToName(p.$ref)] : p
     return param && 'name' in param && (param.in === 'path' || param.in === 'query')
       ? [[`${param.in}:${param.name}`, param] as const]
       : []
   })
-  // Operation-level parameters override path-level ones with the same location and name.
-  const params = [...new Map(resolved).values()]
-  const properties = Object.fromEntries(
-    params.flatMap((p) => (p.schema ? [[p.name, p.schema]] : [])),
-  )
-  const required = params.filter((p) => p.in === 'path' || p.required === true).map((p) => p.name)
-  const bodyObject =
+  return [...new Map(resolved).values()]
+}
+
+/** The schema of the JSON request body of an operation, its `$ref` followed. */
+function bodySchema(openapi: OpenAPI, requestBody: RequestBody | Reference | undefined) {
+  const body =
     requestBody && '$ref' in requestBody && requestBody.$ref
       ? openapi.components?.requestBodies?.[schemaRefToName(requestBody.$ref)]
       : requestBody
-  const body = bodyObject && 'content' in bodyObject ? jsonSchema(bodyObject.content) : undefined
+  return body && 'content' in body ? jsonSchema(body.content) : undefined
+}
 
-  if (Object.keys(properties).length === 0) return body
-  if (body === undefined) return { type: 'object', properties, required }
+/**
+ * The parameters and the body as one object. An object body is flattened next to the
+ * parameters, where a parameter wins a clashing key; any other body is the `body` key.
+ */
+function mergeBody(
+  openapi: OpenAPI,
+  properties: { readonly [name: string]: Schema },
+  required: readonly string[],
+  body: Schema,
+): Schema {
   const target = body.$ref ? openapi.components?.schemas?.[schemaRefToName(body.$ref)] : body
   if (target?.properties === undefined) {
     return { type: 'object', properties: { ...properties, body }, required: [...required, 'body'] }
   }
-  // An object body is flattened next to the parameters; a parameter wins a clashing key.
   const isFree = (key: string) => !(key in properties)
   return {
     type: 'object',
@@ -221,6 +218,23 @@ function makeInput(
     },
     required: [...required, ...(target.required ?? []).filter(isFree)],
   }
+}
+
+/** One input object for a procedure: its path and query parameters, and its JSON body. */
+function makeInput(
+  openapi: OpenAPI,
+  parameters: readonly (Parameter | Reference)[],
+  requestBody: RequestBody | Reference | undefined,
+): Schema | undefined {
+  const params = resolveParameters(openapi, parameters)
+  const properties = Object.fromEntries(
+    params.flatMap((p) => (p.schema ? [[p.name, p.schema]] : [])),
+  )
+  const required = params.filter((p) => p.in === 'path' || p.required === true).map((p) => p.name)
+  const body = bodySchema(openapi, requestBody)
+  if (Object.keys(properties).length === 0) return body
+  if (body === undefined) return { type: 'object', properties, required }
+  return mergeBody(openapi, properties, required, body)
 }
 
 function makeOutput(openapi: OpenAPI, responses: Operation['responses']) {
@@ -252,12 +266,4 @@ function makeRouterName(path: string) {
   const [head = '', ...rest] = words(segment)
   const name = `${head}${rest.map(capitalize).join('')}`
   return /^\d/u.test(name) ? `_${name}` : name
-}
-
-function words(text: string) {
-  return text.split(/[^A-Za-z0-9]+/u).filter(Boolean)
-}
-
-function capitalize(text: string) {
-  return `${text.charAt(0).toUpperCase()}${text.slice(1)}`
 }

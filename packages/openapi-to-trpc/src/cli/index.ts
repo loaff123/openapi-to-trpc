@@ -1,21 +1,19 @@
 import { fileURLToPath } from 'node:url'
 
 import { Console, Effect, FileSystem, Option, Runtime, Schema } from 'effect'
+import type { PlatformError } from 'effect'
 import { Argument, CliError, CliOutput, Command, Flag } from 'effect/cli'
 
-const COMMAND_NAME = 'openapi-to-trpc'
+import { DEFAULT_CONFIG_FILE, INPUT_EXTENSIONS } from '../constants/index.js'
 
-/** Config file picked up from the working directory when neither `<input>` nor `--config` is given. */
-const DEFAULT_CONFIG_FILE = 'openapi-to-trpc.config.ts'
+const COMMAND_NAME = 'openapi-to-trpc'
 
 // `Schema.refine` both rejects the value at runtime and narrows the parsed type. The template
 // literal alone would do the same check but reports "Expected a string matching template literal
 // parts"; wrapping it in `Schema.is` and refining with it is what buys the sentence below.
 const DocumentPathSchema = Schema.String.pipe(
   Schema.refine(
-    Schema.is(
-      Schema.TemplateLiteral([Schema.String, Schema.Literals(['.yaml', '.yml', '.json', '.tsp'])]),
-    ),
+    Schema.is(Schema.TemplateLiteral([Schema.String, Schema.Literals(INPUT_EXTENSIONS)])),
     { message: 'an OpenAPI (.yaml, .json) or TypeSpec (.tsp) document' },
   ),
 )
@@ -64,7 +62,7 @@ function showHelp(message: string) {
  * modes: an `<input>` document (with `--output` / `--schema`), or a config file — `--config`
  * or `./openapi-to-trpc.config.ts`. The two are mutually exclusive.
  *
- * The generator pipeline pulls in the OpenAPI parser, the TypeSpec compiler and ts-morph.
+ * The generator pipeline pulls in the OpenAPI parser, the TypeSpec compiler and oxc-parser.
  * `--help`, `--version`, `--completions` and every rejected command line must not pay for
  * that, so it is loaded past the guard clauses rather than at module scope.
  */
@@ -84,7 +82,7 @@ function generate(args: Command.Command.Config.Infer<typeof commandLine>) {
       return yield* showHelp('--output and --schema describe an <input> document.')
     }
     // Past the guards, so `--help`, `--version` and a rejected command line never load the
-    // OpenAPI parser, the TypeSpec compiler and ts-morph.
+    // OpenAPI parser, the TypeSpec compiler and oxc-parser.
     const [{ parseConfig, readConfig }, { openapiToTrpc }] = yield* Effect.promise(() =>
       Promise.all([import('../config/index.js'), import('../core/index.js')]),
     )
@@ -146,7 +144,13 @@ const command = Command.make(COMMAND_NAME, commandLine, generate).pipe(
  * one directory below the manifest. A manifest that is missing or malformed is a broken
  * install, so it fails — through the error channel, as a sentence.
  */
-export function cli(entryUrl: string) {
+export function cli(
+  entryUrl: string,
+): Effect.Effect<
+  void,
+  CliError.CliError | Error | PlatformError.PlatformError | Schema.SchemaError,
+  Command.Environment
+> {
   return Effect.gen(function* () {
     const manifestPath = fileURLToPath(new URL('../package.json', entryUrl))
     const fs = yield* FileSystem.FileSystem
