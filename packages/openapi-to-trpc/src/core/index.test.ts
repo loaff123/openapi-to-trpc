@@ -1054,27 +1054,30 @@ export const appRouter = t.router({ Users: UsersRouter, users: usersRouter })
     expect(read('index.ts')).toBe(index)
   })
 
-  it('refuses a component destination that holds a router before writing any file', async () => {
-    spec(['/examples'])
-    await generate()
-    implement('examples.ts')
-    const before = list().map((file) => [file, read(file)])
-    fs.appendFileSync(
-      path.join(dir, 'events.yaml'),
-      'components:\n  examples:\n    Demo: { value: hello }\n',
-    )
-    const output = path.join(routes(), 'examples.ts')
-    const error = await runError({
-      input: path.join(dir, 'events.yaml'),
-      output: routes(),
-      components: { examples: { output, split: false } },
-    })
-    expect(error._tag).toBe('GenerateError')
-    expect(error.message).toBe(
-      `${output} declares examplesRouter: move the router or choose another component output before generating`,
-    )
-    expect(list().map((file) => [file, read(file)])).toStrictEqual(before)
-  })
+  it.each([
+    ['before', ''],
+    ['after', 'components:\n  examples:\n    Demo: { value: hello }\n'],
+  ])(
+    'refuses a component destination that holds a router %s the first entry is added',
+    async (_, components) => {
+      spec(['/examples'])
+      await generate()
+      implement('examples.ts')
+      const before = list().map((file) => [file, read(file)])
+      fs.appendFileSync(path.join(dir, 'events.yaml'), components)
+      const output = path.join(routes(), 'examples.ts')
+      const error = await runError({
+        input: path.join(dir, 'events.yaml'),
+        output: routes(),
+        components: { examples: { output, split: false } },
+      })
+      expect(error._tag).toBe('GenerateError')
+      expect(error.message).toBe(
+        `${output} declares examplesRouter: move the router or choose another component output before generating`,
+      )
+      expect(list().map((file) => [file, read(file)])).toStrictEqual(before)
+    },
+  )
 
   it('gives no router the name of a file the generator rewrites', async () => {
     fs.writeFileSync(
